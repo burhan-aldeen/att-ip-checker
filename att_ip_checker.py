@@ -3,6 +3,7 @@ import json
 import sys
 import socket
 import re
+import os
 
 # AT&T known identifiers
 ATT_ORGS = [
@@ -13,7 +14,24 @@ ATT_ORGS = [
     "southwestern bell", "pacific bell", "att global network"
 ]
 
-ATT_ASNS = ["7018", "797", "6389", "7132", "2686", "134536", "20055", "166.25"]
+ATT_ASNS = [
+    "7018",     # ATT-INTERNET4 – main backbone, 92M+ IPs
+    "797",      # AT&T Services, Inc.
+    "2686",     # AT&T Enterprises, LLC – 1.3M IPs
+    "6389",     # BELLSOUTH-NET-BLK – 4.5M IPs
+    "20057",    # ATT-MOBILITY-LLC-AS20057 – AT&T Mobility, 4M+ IPs
+    "14654",    # WAYPORT – AT&T WiFi, 1.6M IPs
+    "7132",     # SBIS-AS – SBC legacy
+    "7287",     # PBI-NET-BLK2 – Pacific Bell legacy, 451K IPs
+    "4185",     # ATTIS-ASN4185 – 199K IPs
+    "6431",     # ATT-RESEARCH – 396K IPs
+    "2386",     # INS-AS – 295K IPs
+    "13979",    # ATT-IPFR – 98K IPs
+    "4473",     # ATTIS-ASN4473 – 78K IPs
+    "134536",   # ATT-NBE-GB – AT&T Japan/International (APNIC)
+    "6269",     # ATT-INTERNET2
+    "6478",     # ATT-INTERNET3
+]
 
 # Keywords that mean NOT AT&T (known hosting/cloud companies)
 NON_ATT_KEYWORDS = [
@@ -76,6 +94,38 @@ def ipinfo_query(ip):
     except:
         return {}
 
+def passive_dns_query(ip):
+    try:
+        hostname, _, _ = socket.gethostbyaddr(ip)
+        return [hostname.lower()]
+    except:
+        return []
+
+def circl_passive_dns(ip):
+    try:
+        req = urllib.request.Request(
+            f"https://www.circl.lu/pdns/query/{ip}",
+            headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read())
+            return list(set(r["rrname"].rstrip(".").lower() for r in data if "rrname" in r))
+    except:
+        return []
+
+def shodan_query(ip):
+    key = os.environ.get("SHODAN_API_KEY", "")
+    if not key:
+        return {}
+    try:
+        req = urllib.request.Request(
+            f"https://api.shodan.io/shodan/host/{ip}?key={key}"
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read())
+    except:
+        return {}
+
 def check(ip):
     print(f"\n{'='*60}")
     print(f"  IP: {ip}")    
@@ -100,10 +150,19 @@ def check(ip):
     iinfo = ipinfo_query(ip)
     org_ipinfo = iinfo.get("org", "").lower()
 
+    # Enrichment sources
+    rdns_names = passive_dns_query(ip)
+    circl_names = circl_passive_dns(ip)
+    shodan_data = shodan_query(ip)
+
     # ===== SCORE =====
     score = 0
     reasons = []
     all_entity_text = " ".join([e["text"] for e in entities]).lower()
+
+    ATT_DOMAINS = ["att.com", "cricketwireless.com", "bellsouth.com", "sbc.com",
+                   "ameritech.com", "pacbell.com", "swbell.com", "att.net",
+                   "firstnet.com", "currently.com"]
 
     # Check for KNOWN NON-ATT entity as registrant/customer (strong negative)
     non_att_found = None
@@ -150,6 +209,34 @@ def check(ip):
             reasons.append(f"Entity '{e['handle']}' references AT&T")
             break
 
+    # Signal 7: Reverse DNS hostname matches AT&T
+    for name in rdns_names:
+        if any(d in name for d in ATT_DOMAINS):
+            score += 2
+            reasons.append(f"rDNS resolves to AT&T domain: {name}")
+            break
+
+    # Signal 8: CIRCL passive DNS shows AT&T domains
+    for cname in circl_names:
+        if any(d in cname for d in ATT_DOMAINS):
+            score += 2
+            reasons.append(f"Passive DNS history shows AT&T domain: {cname}")
+            break
+
+    # Signal 9: Shodan hostnames or org confirm AT&T
+    if shodan_data:
+        shodan_hostnames = shodan_data.get("hostnames", [])
+        for hn in shodan_hostnames:
+            hn_lower = hn.lower()
+            if any(d in hn_lower for d in ATT_DOMAINS):
+                score += 2
+                reasons.append(f"Shodan hostname matches AT&T: {hn}")
+                break
+        shodan_org = shodan_data.get("org", "").lower()
+        if "att" in shodan_org:
+            score += 2
+            reasons.append(f"Shodan org: {shodan_org}")
+
     # Anti-signal: non-ATT registrant/customer found
     if non_att_found:
         kw, txt = non_att_found
@@ -159,6 +246,19 @@ def check(ip):
             reasons.append(f"-3 penalty for non-AT&T registrant ({kw})")
         else:
             score = 0
+
+    # Anti-signal: ipinfo org is a known non-AT&T provider (e.g., NTT, Cogent, etc.)
+    # Only applies if "att" is NOT in the org string (AT&T IPs in carrier-neutral data centers
+    # often mention the DC provider in their name, e.g. "ATT NBE Equinix London")
+    ipinfo_non_att = None
+    if "att" not in org_ipinfo:
+        for kw in NON_ATT_KEYWORDS:
+            if kw in org_ipinfo:
+                ipinfo_non_att = kw
+                break
+    if ipinfo_non_att:
+        reasons.append(f"-2 penalty: ipinfo org is {org_ipinfo.strip()} ({ipinfo_non_att})")
+        score = max(0, score - 2)
 
     # Display results
     print(f"\n  Network Name : {data.get('name', 'N/A')}")
@@ -176,6 +276,13 @@ def check(ip):
         role_str = ", ".join(e["roles"])
         txt = e["text"][:120].replace("\n", " ")
         print(f"    [{role_str}] {txt}")
+
+    if rdns_names:
+        print(f"  rDNS         : {rdns_names[0]}")
+    if circl_names:
+        print(f"  PDNS history : {len(circl_names)} records")
+    if shodan_data and shodan_data.get("hostnames"):
+        print(f"  Shodan host  : {', '.join(shodan_data['hostnames'][:3])}")
 
     print(f"\n  AT&T Score   : {score} / 10")
     print(f"  Reasons:")
@@ -207,12 +314,12 @@ def extract_ip(raw):
     return None
 
 def banner():
-    print(r"""
-     ╔══════════════════════════════════════════════════════╗
-     ║           AT&T IP Ownership Validator               ║
-     ║    Multi-RIR RDAP · Heuristic Scoring · ASN Map     ║
-     ╚══════════════════════════════════════════════════════╝
-    """)
+    print()
+    print("=" * 56)
+    print("     AT&T IP Ownership Validator")
+    print("     Multi-RIR RDAP | Heuristic Scoring | Enrichment")
+    print("=" * 56)
+    print()
 
 if __name__ == "__main__":
     banner()
