@@ -206,8 +206,16 @@ def extract_ip(raw):
             return None
     return None
 
+def banner():
+    print(r"""
+     ╔══════════════════════════════════════════════════════╗
+     ║           AT&T IP Ownership Validator               ║
+     ║    Multi-RIR RDAP · Heuristic Scoring · ASN Map     ║
+     ╚══════════════════════════════════════════════════════╝
+    """)
+
 if __name__ == "__main__":
-    print("=== AT&T IP Checker ===")
+    banner()
     while True:
         raw = input("Enter IP (or q to quit): ").strip()
         if raw.lower() in ["q", "quit", "exit", ""]:
